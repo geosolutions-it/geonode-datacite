@@ -1,20 +1,15 @@
 import logging
-from django.conf import settings
 from django.contrib import admin
 from django.http import HttpResponseRedirect
 from django.shortcuts import get_object_or_404, render
 from django.urls import path
 
 from geonode_datacite.forms import DataCiteForm
-from geonode_datacite.utils import DATACITE_TYPE_MAPPING, update_resource_doi
-from geonode_datacite.handler import datacite_handler
+from geonode_datacite.utils import DataCiteStateError, generate_doi
 from geonode_datacite.models import DataCite
 from geonode.base.models import ResourceBase
-from geonode.documents.models import Document
 from django.urls import reverse
 from django.contrib import messages
-from geonode.utils import build_absolute_uri
-from geonode.metadata.manager import metadata_manager
 
 logger = logging.getLogger(__name__)
 # Register your models here.
@@ -108,165 +103,16 @@ class DataCiteAdmin(admin.ModelAdmin):
         """
         Creates the DOI in Datacite and then update the DOI in GeoNode
         """
-        # getting GeoNode Resource
         try:
-            resource = get_object_or_404(
-                ResourceBase, pk=resource_pk
-            ).get_real_instance()
-            datacite_entry = DataCite.objects.filter(resource=resource).first()
-
-            if datacite_entry and resource.doi:
-                if (
-                    datacite_entry.state == DataCite.State.draft
-                    and event == DataCite.State.findable
-                ):
-                    datacite_handler.publish_doi(pk=resource.doi)
-                    datacite_entry.state = DataCite.State.findable
-                    datacite_entry.save()
-                    messages.add_message(
-                        request,
-                        messages.SUCCESS,
-                        f"DOI has been updated to Findable for resource: {resource.title}",
-                    )
-                else:
-                    messages.add_message(
-                        request,
-                        messages.WARNING,
-                        f"DOI for resource '{resource.title}' is already in state '{datacite_entry.state}' and cannot be re-published as '{event}'.",
-                    )
-                return HttpResponseRedirect(
-                    reverse("admin:geonode_datacite_datacite_changelist")
-                )
-            resource_type = settings.DATACITE_RESOURCE_TYPE_GENERAL
-            geolocations = []
-            if resource.ll_bbox:
-                try:
-                    bbox = resource.ll_bbox
-                    xmin, xmax, ymin, ymax = (float(coord) for coord in bbox[:4])
-
-                    # Calculate center point
-                    center_lon = (xmin + xmax) / 2
-                    center_lat = (ymin + ymax) / 2
-
-                    geolocation = {
-                        "geoLocationPoint": {
-                            "pointLongitude": center_lon,
-                            "pointLatitude": center_lat
-                        },
-                        "geoLocationBox": {
-                            "westBoundLongitude": xmin,
-                            "eastBoundLongitude": xmax,
-                            "southBoundLatitude": ymin,
-                            "northBoundLatitude": ymax
-                        }
-                    }
-                    geolocations.append(geolocation)
-                except Exception as e:
-                    logger.warning(f"Error extracting geolocation: {e}")
-
-            try:
-                metadata = metadata_manager.build_schema_instance(resource)
-            except Exception as e:
-                logger.warning(f"Could not extract metadata using metadata_manager: {e}")
-                metadata = {}
-            # Extract creators from metadata (configurable field)
-            creators = []
-            creator_field = getattr(settings, "CREATOR_METADATA_FIELD", None)
-            if creator_field:
-                field_value = metadata.get(creator_field)
-                if isinstance(field_value, list):
-                    for item in field_value:
-                        fullname = (item.get("fullname") or "").strip()
-                        orcid = item.get("orcid")
-                        if not fullname and not orcid:
-                            continue
-
-                        creator = {"nameType": "Personal"}
-                        if fullname:
-                            name_parts = fullname.rsplit(" ", 1)
-                            creator["givenName"] = name_parts[0]
-                            if len(name_parts) == 2:
-                                creator["familyName"] = name_parts[1]
-
-                        if orcid:
-                            creator["nameIdentifiers"] = [{
-                                "nameIdentifier": orcid,
-                                "schemeUri": "https://orcid.org",
-                                "nameIdentifierScheme": "ORCID",
-                            }]
-
-                        creators.append(creator)
-            else:
-                # fallback only when no metadata field is configured
-                if getattr(settings, "DATACITE_CREATOR", None):
-                    creators.append({
-                        "name": settings.DATACITE_CREATOR,
-                        "nameType": settings.DATACITE_CREATOR_TYPE,
-                    })
-
-            # Publisher
-            publisher = {"name": settings.DATACITE_PUBLISHER}
-            publisher_ror_id = getattr(settings, "DATACITE_PUBLISHER_ROR_ID", None)
-            if publisher_ror_id:
-                publisher["publisherIdentifier"] = publisher_ror_id
-
-
-            try:
-                link = resource.link_set.filter(link_type='data').last()
-                format = [link.mime] if link and link.mime else []
-            except Exception:
-                format = []
-            
-            # Descriptions from abstract
-            descriptions = []
-            if resource.abstract:
-                descriptions.append({
-                    "description": resource.abstract,
-                    "descriptionType": "Abstract"
-                })
-
-            # Size from metadata (configurable field)
-            sizes = []
-            file_size_field = getattr(settings, "FILE_SIZE_METADATA_FIELD", None)
-            if file_size_field:
-                file_size = metadata.get(file_size_field)
-                if file_size:
-                    sizes.append(str(file_size))
-
-            # callid datacite for the DOI generation
-
-            response = datacite_handler.create_doi(
-               data={
-                   "event": event,
-                   "title": resource.title,
-                   "language": resource.language,
-                   "resource_type": resource_type,
-                   "url": build_absolute_uri(reverse("resolve_uuid", args=[resource.uuid])),
-                   "abstract": resource.abstract,
-                   "uuid": resource.uuid,
-                   "license_name": str(resource.license) if resource.license else '',
-                   "geolocations": geolocations,
-                   "creators": creators,
-                   "publisher": publisher,
-                   "descriptions": descriptions,
-                   "sizes": sizes,
-                   "format": format,
-                   "version": metadata.get(settings.DATACITE_VERSION, None)
-               }
-            )
-            data = response.json()
-
-            obj = datacite_entry or DataCite(resource=resource)
-            obj.url = f"{settings.DATACITE_DETAIL_URL}/{data['data']['id']}"
-            obj.state = event
-            obj.save()
-            # update resource object
-            update_resource_doi(resource, data["data"]["id"])
+            resource = get_object_or_404(ResourceBase, pk=resource_pk)
+            _obj = generate_doi(resource, event)
             messages.add_message(
                 request,
                 messages.SUCCESS,
-                f"DOI has been published for resource: {resource.title}",
+                f"DOI is in state '{_obj.state}' for resource: {resource.title}",
             )
+        except DataCiteStateError as e:
+            messages.add_message(request, messages.WARNING, str(e))
         except Exception as e:
             logger.error(e)
             messages.add_message(
